@@ -195,7 +195,7 @@ public:
     runtime::BeginSummary finish_prefill(q35::SequenceHandle sequence, std::uint32_t remaining,
                                          bool terminal) {
         std::uint32_t processed = 0;
-        for (unsigned iteration = 0; iteration < remaining / (kChunk / 16) + 4; ++iteration) {
+        for (unsigned iteration = 0; iteration < remaining + 4; ++iteration) {
             const bool recovering = program_.recovery_pending(sequence);
             reserve(sequence, q35::ExecutionUnitKind::Prefill);
             auto step = driver_.prefill(sequence);
@@ -258,40 +258,26 @@ public:
         expect_empty("consecutive decode and terminal append leaked context");
     }
 
-    void prefill_yields_to_active_peer() {
+    void long_prefill_keeps_full_chunks_with_decoding_peers() {
         auto peer_base = request(32);
         const auto peer = bind(peer_base);
         finish_prefill(peer, 32, false);
         auto long_base = request(kPromptTokens);
         const auto sequence = bind(long_base, 1);
-        reserve(sequence, q35::ExecutionUnitKind::Prefill);
-        const auto bounded = driver_.prefill(sequence);
-        const auto& bounded_row = bounded.rows.at(0);
-        require(bounded_row.processed_prompt_tokens == kChunk / 16 && !bounded_row.complete &&
-                    !bounded.pending && !bounded_row.capture_ready,
-                "long prefill did not yield before blocking an active output lane");
-        // The peer must still be able to publish and complete after the bounded forward.
+        require(program_.prefill_candidate(sequence).unit_max_tokens == kChunk,
+                "an active peer reduced the long prefill budget");
+        prefill_prefix(sequence, kChunk);
         decode_and_finish(peer);
         auto replacement_base = request(32);
         const auto replacement = bind(replacement_base);
         finish_prefill(replacement, 32, false);
-        reserve(sequence, q35::ExecutionUnitKind::Prefill);
-        const auto next = driver_.prefill(sequence);
-        const auto& next_row = next.rows.at(0);
-        require(next_row.processed_prompt_tokens == kChunk / 16 && !next_row.complete &&
-                    !next.pending && !next_row.capture_ready,
-                "long prefill stopped yielding after its output peer was replaced");
-        require(driver_.abort(replacement).status == runtime::ConsumeStatus::Consumed,
-                "active peer did not release its execution lane");
-        reserve(sequence, q35::ExecutionUnitKind::Prefill);
-        const auto ordinary = driver_.prefill(sequence);
-        const auto& ordinary_row = ordinary.rows.at(0);
-        require(ordinary_row.processed_prompt_tokens == kChunk && !ordinary_row.complete &&
-                    !ordinary.pending && !ordinary_row.capture_ready,
-                "prefill did not recover its full chunk after the active peer ended");
-        require(driver_.abort(sequence).status == runtime::ConsumeStatus::Consumed,
-                "bounded prefill did not release its partial continuation");
-        expect_empty("bounded peer prefill retained Context ownership");
+        require(program_.prefill_candidate(sequence).unit_max_tokens == kChunk,
+                "replacing the active peer changed the long prefill budget");
+        prefill_prefix(sequence, kChunk);
+        decode_and_finish(replacement);
+        finish_prefill(sequence, kPromptTokens - 2 * kChunk, false);
+        decode_and_finish(sequence);
+        expect_empty("mixed prefill and decode retained Context ownership");
     }
 
     void short_prefill_keeps_full_chunks() {
@@ -311,34 +297,6 @@ public:
         require(driver_.abort(peer).status == runtime::ConsumeStatus::Consumed,
                 "short-prefill peer did not release its execution lane");
         expect_empty("short peer prefill retained Context ownership");
-    }
-
-    void recovery_prefill_stays_within_grant_when_peer_finishes() {
-        auto base = request(kPromptTokens);
-        const auto sequence = bind(base);
-        prefill_prefix(sequence, kChunk);
-        require(program_.start_pause(sequence, {runtime::PauseKind::KeepDevice, {0}}),
-                "fixture could not retain its paused prefill");
-        auto saved = settle();
-        require(saved.paused && saved.paused->has_snapshot(), "fixture lost its snapshot");
-
-        const auto peer = bind(request(32), 1);
-        finish_prefill(peer, 32, false);
-        const auto resumed = bind(base, 0, &*saved.paused, q35::ExecutionUnitKind::Prefill);
-        require(program_.recovery_pending(resumed), "restored prefill has no recovery grant");
-        require(driver_.abort(peer).status == runtime::ConsumeStatus::Consumed,
-                "could not retire the active output peer");
-
-        // Binding saw a live output peer and only guaranteed its short prefill window.
-        require(program_.prefill_candidate(resumed).unit_max_tokens == kChunk / 16,
-                "retiring a peer enlarged the promised recovery window");
-        prefill_prefix(resumed, kChunk / 16);
-        require(!program_.recovery_pending(resumed) &&
-                    program_.prefill_candidate(resumed).unit_max_tokens == kChunk,
-                "new progress did not release the retained grant");
-        require(driver_.abort(resumed).status == runtime::ConsumeStatus::Consumed,
-                "restored prefill could not abort");
-        expect_empty("restored prefill retained execution resources");
     }
 
     void chat_markers_share_prefill_unit() {
@@ -2429,9 +2387,8 @@ int main(int argc, char** argv) {
             fixture.input_capture_retry_and_share();
             fixture.active_input_zero_growth_binding();
             fixture.consecutive_decode_terminal();
-            fixture.prefill_yields_to_active_peer();
+            fixture.long_prefill_keeps_full_chunks_with_decoding_peers();
             fixture.short_prefill_keeps_full_chunks();
-            fixture.recovery_prefill_stays_within_grant_when_peer_finishes();
             fixture.chat_markers_share_prefill_unit();
             fixture.replay_carries_independent_input();
             fixture.retained_input_host_suffix();

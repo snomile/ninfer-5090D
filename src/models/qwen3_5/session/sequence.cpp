@@ -109,23 +109,9 @@ std::uint32_t SessionImpl::window_end(const SequenceState& state, const RequestC
                                       std::uint32_t begin, std::uint32_t end,
                                       const vision::Window& window) const {
     end = std::min(end, begin + prefill_chunk);
-    // Recovery binding already owns a finite progress grant. A peer may finish
-    // or an optional capture may be skipped before that grant is executed.
+    // Optional capture changes must not enlarge a retained recovery grant.
     if (request.lifecycle == Lifecycle::Prefilling && request.recovery)
         end = std::min(end, request.recovery->coverage.main_frontier);
-    if (request.lifecycle == Lifecycle::Prefilling &&
-        request.base->summary.prompt_tokens > 2ULL * prefill_chunk &&
-        std::any_of(requests.begin(), requests.end(), [&](const auto& peer) {
-            return &peer != &request && peer.lifecycle == Lifecycle::Active;
-        })) {
-        // Bound the non-preemptible forward pass while another lane can publish output.
-        // Keep requests fitting two nominal chunks intact to avoid extra short-tail passes.
-        // Demand and execution use this same window, and pure prefill keeps the full chunk.
-        // A packed prompt can still have work left after its peer starts streaming.
-        // Bound each intervening forward, including at long attention frontiers.
-        const auto peer_chunk = std::clamp(prefill_chunk / 16, 1U, 16U);
-        end = std::min(end, begin + peer_chunk);
-    }
     if (request.capture_reservation) end = std::min(end, request.capture_reservation->frontier);
     if (begin < request.base->summary.prompt_tokens)
         end = std::min(end, request.base->summary.prompt_tokens);
