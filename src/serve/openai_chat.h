@@ -40,6 +40,7 @@ struct OpenAIChatResponseIdentity {
 };
 
 OpenAIChatResponseIdentity make_openai_chat_response_identity(std::string model);
+[[nodiscard]] ApiError chat_preparation_error(const OpenAIChatRequest& request, ApiError error);
 std::string make_chat_completion_response(const OpenAIChatResponseIdentity& identity,
                                           const GenerationOutcome& outcome);
 

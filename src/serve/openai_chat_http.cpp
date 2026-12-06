@@ -54,9 +54,10 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             request.stream ? GenerationConsumerMode::Streaming : GenerationConsumerMode::Aggregate,
             std::move(observation), [&req] { return client_disconnected(req); });
     } catch (const ApiException& exception) {
+        const auto error = chat_preparation_error(request, exception.error());
         record_request_rejected(make_request_rejection_log_context(
-            req_id, "openai_chat_completions", request.generation, metadata, exception.error()));
-        write_openai_error(res, exception.error());
+            req_id, "openai_chat_completions", request.generation, metadata, error));
+        write_openai_error(res, error);
         return;
     } catch (const std::exception& exception) {
         ApiError error;
