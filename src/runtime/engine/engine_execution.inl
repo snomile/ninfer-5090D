@@ -362,12 +362,27 @@ template <class Instance>
 [[nodiscard]] bool EngineCore<Instance>::start_prefill(const PrefillMembership& membership) {
     auto flight = freeze_members(membership.lanes,
                                  membership.is_replay ? UnitKind::Replay : UnitKind::Prefill);
+    const auto needs_boundary = [](const auto& request) {
+        return !request->prefill_observed && static_cast<bool>(request->observation.scheduling);
+    };
+    const auto started = !membership.is_replay &&
+                                 std::any_of(flight.requests.begin(), flight.requests.end(),
+                                             needs_boundary)
+                             ? Clock::now()
+                             : Clock::time_point{};
     ExecutionCallScope call(*this);
     const auto ticket = membership.is_replay
                             ? instance_.session->start_replay(flight.sequences.front())
                             : instance_.session->start_prefill(flight.sequences, membership.grants);
     call.finish();
     if (!ticket) return false;
+    if (started != Clock::time_point{}) {
+        for (const auto& request : flight.requests) {
+            if (!needs_boundary(request)) continue;
+            request->prefill_observed = true;
+            observe_scheduling(request, GenerationSchedulingTransition::PrefillStarted, started);
+        }
+    }
     flight.ticket = *ticket;
     for (const auto& member : flight.requests) member->execution_in_flight = true;
     for (const auto lane : flight.lanes) reserved_units_[lane].reset();

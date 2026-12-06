@@ -98,7 +98,7 @@ private:
     void record_request_rejected(const RequestRejectionLogContext& context);
     void record_request_done(const RequestLogContext& context, const GenerationOutcome& outcome);
     void record_request_failure(const RequestLogContext& context, const RequestFailure& failure);
-    void record_response_failure(std::uint64_t request_id, const RequestFailure& failure);
+    void record_response_failure(const RequestLogContext& context, const RequestFailure& failure);
     void record_throughput(const ThroughputReport& report);
     void run_stats_reporter();
     void stop_stats_reporter();

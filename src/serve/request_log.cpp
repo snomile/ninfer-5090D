@@ -133,29 +133,6 @@ Json event_base(const std::string& server_instance_id, std::uint64_t timestamp, 
                 {"server_instance_id", server_instance_id}};
 }
 
-const char* scheduling_transition_name(ninfer::GenerationSchedulingTransition transition) {
-    using Transition = ninfer::GenerationSchedulingTransition;
-    switch (transition) {
-    case Transition::PauseStarted:
-        return "pause_started";
-    case Transition::Paused:
-        return "paused";
-    case Transition::RestoreStarted:
-        return "restore_started";
-    case Transition::Restored:
-        return "restored";
-    case Transition::ReplayComplete:
-        return "replay_complete";
-    case Transition::RecoveryComplete:
-        return "recovery_complete";
-    case Transition::SnapshotRevoked:
-        return "snapshot_revoked";
-    case Transition::Terminal:
-        return "terminal";
-    }
-    throw std::logic_error("invalid scheduling transition");
-}
-
 Json recovery_route_json(ninfer::GenerationRecoveryRoute route) {
     return route == ninfer::GenerationRecoveryRoute::None
                ? Json(nullptr)
@@ -596,6 +573,9 @@ format_request_scheduling_json(const std::string& server_instance_id,
     record["steady_ns"]         = observation.steady_ns;
     record["elapsed_ns"]        = observation.elapsed_ns;
     record["preemption_index"]  = observation.preemption_index;
+    record["prefix_cache_hit_tokens"] = observation.reused_prompt_tokens;
+    record["device_to_host_bytes"]    = observation.device_to_host_bytes;
+    record["host_to_device_bytes"]    = observation.host_to_device_bytes;
     record["progress"]          = Json{
                  {"global_prefill_tokens", observation.global_prefill_tokens},
                  {"global_decode_tokens", observation.global_decode_tokens},

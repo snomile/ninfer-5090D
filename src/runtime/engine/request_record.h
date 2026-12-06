@@ -207,6 +207,7 @@ struct RequestRecord {
     Clock::time_point submitted;
     std::optional<Clock::time_point> admitted_at;
     std::optional<Clock::time_point> first_token;
+    bool prefill_observed = false;
     std::optional<Clock::time_point> last_token;
     bool queue_wait_recorded = false;
     std::optional<GenerationBudget> budget;

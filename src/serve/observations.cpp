@@ -63,13 +63,21 @@ std::shared_ptr<MonitorEvents::Subscription> MonitorEvents::subscribe() {
     std::lock_guard lock(mutex_);
     if (closed_) return {};
     for (auto& weak : subscribers_) {
-        if (weak.expired()) {
+        if (const auto previous = weak.lock(); !previous || previous->closed()) {
             auto result = std::make_shared<Subscription>();
             weak        = result;
             return result;
         }
     }
     return {};
+}
+
+bool MonitorEvents::has_subscribers() const {
+    std::lock_guard lock(mutex_);
+    return !closed_ && std::any_of(subscribers_.begin(), subscribers_.end(), [](const auto& weak) {
+        const auto subscriber = weak.lock();
+        return subscriber && !subscriber->closed();
+    });
 }
 
 void MonitorEvents::publish(const std::string& event) {
@@ -114,13 +122,29 @@ ServiceSnapshot ServiceObservations::snapshot(bool include_requests) const {
 }
 
 void ServiceObservations::event(const char* kind, std::uint64_t id, nlohmann::json details) {
+    if (details.is_null()) details = nlohmann::json::object();
+    if (!details.contains("http_request_id")) {
+        std::lock_guard lock(mutex_);
+        if (const auto request = requests_.find(id); request != requests_.end()) {
+            details["http_request_id"] = request->second.http_request_id;
+        }
+    }
     std::lock_guard lock(event_mutex_);
+    using namespace std::chrono;
+    const auto now_ns = steady_ns();
+    const auto captured_ns = details.value("steady_ns", now_ns);
+    const auto point = nanoseconds(captured_ns && captured_ns <= now_ns ? captured_ns : now_ns);
+    details["steady_ns"] = point.count();
+    const auto wall_duration = wall_origin_.time_since_epoch() +
+                               (point - steady_origin_.time_since_epoch());
+    const auto timestamp_ms = duration_cast<milliseconds>(wall_duration).count();
     nlohmann::json payload{{"server_instance_id", instance_id_},
+                           {"request_timeline_version", 1},
                            {"sequence", ++event_sequence_},
-                           {"timestamp_unix_ms", static_cast<std::uint64_t>(unix_seconds() * 1000)},
+                           {"timestamp_unix_ms", timestamp_ms},
                            {"kind", kind},
-                           {"request_id", id}};
-    if (!details.is_null()) payload["details"] = std::move(details);
+                           {"request_id", id},
+                           {"details", std::move(details)}};
     events.publish("event: " + std::string(kind) + "\ndata: " + payload.dump() + "\n\n");
 }
 
@@ -136,7 +160,10 @@ void ServiceObservations::preparing(std::uint64_t id, std::string protocol,
                                              .stream          = metadata.stream});
         ++counters_.submitted;
     }
-    event("request_preparing", id);
+    if (events.has_subscribers()) {
+        event("request_preparing", id,
+              {{"http_request_id", metadata.http_request_id}, {"model", metadata.model}});
+    }
 }
 
 void ServiceObservations::prepared(const RequestLogContext& context) {
@@ -149,7 +176,12 @@ void ServiceObservations::prepared(const RequestLogContext& context) {
             it->second.response_id       = context.response_id;
         }
     }
-    event("request_submitted", context.id, {{"engine_request_id", context.engine_request_id}});
+    if (events.has_subscribers()) {
+        event("request_submitted", context.id,
+              {{"engine_request_id", context.engine_request_id},
+               {"http_request_id", context.http_request_id},
+               {"model", context.model}});
+    }
 }
 
 void ServiceObservations::first_token(std::uint64_t id,
@@ -159,27 +191,39 @@ void ServiceObservations::first_token(std::uint64_t id,
         std::lock_guard lock(mutex_);
         counters_.ttft.observe(seconds);
     }
-    event("first_token", id, {{"ttft_seconds", seconds}});
+    if (events.has_subscribers()) event("first_token", id, {{"ttft_seconds", seconds}});
 }
 
 void ServiceObservations::scheduling(std::uint64_t id,
                                      const GenerationSchedulingObservation& value) {
-    constexpr std::array transitions{"pause_started",    "paused",          "restore_started",
-                                     "restored",         "replay_complete", "recovery_complete",
-                                     "snapshot_revoked", "terminal"};
-    event(transitions[static_cast<unsigned>(value.transition)], id,
+    if (!events.has_subscribers()) return;
+    event(scheduling_transition_name(value.transition), id,
           {{"engine_request_id", value.engine_request_id},
            {"steady_ns", value.steady_ns},
+           {"elapsed_ns", value.elapsed_ns},
            {"preemption_index", value.preemption_index},
            {"phase", request_phase_name(value.phase)},
-           {"route", recovery_route_name(value.route)}});
+           {"route", recovery_route_name(value.route)},
+           {"computed_prefill_tokens", value.request_prefill_tokens},
+           {"decode_tokens", value.request_decode_tokens},
+           {"replayed_tokens", value.request_replayed_tokens},
+           {"cached_tokens", value.reused_prompt_tokens},
+           {"device_to_host_bytes", value.device_to_host_bytes},
+           {"host_to_device_bytes", value.host_to_device_bytes}});
+}
+
+// The caller holds mutex_ across removal and the terminal counter update.
+std::string ServiceObservations::forget_request(std::uint64_t id) {
+    const auto request = requests_.extract(id);
+    return request ? std::move(request.mapped().http_request_id) : std::string{};
 }
 
 void ServiceObservations::done(std::uint64_t id, const GenerationOutcome& outcome) {
     const bool cancelled = outcome.finish_reason == FinishReason::Cancelled;
+    std::string http_request_id;
     {
         std::lock_guard lock(mutex_);
-        requests_.erase(id);
+        http_request_id = forget_request(id);
         ++(cancelled ? counters_.cancelled : counters_.completed);
         if (outcome.stats.constraint) {
             const auto& c = *outcome.stats.constraint;
@@ -195,35 +239,58 @@ void ServiceObservations::done(std::uint64_t id, const GenerationOutcome& outcom
                                    outcome.service_prepare_seconds);
         counters_.queue.observe(outcome.stats.engine_timing.queue_wait_seconds);
     }
+    if (!events.has_subscribers()) return;
     event(cancelled ? "request_cancelled" : "request_completed", id,
-          {{"prompt_tokens", outcome.prompt_tokens},
-           {"completion_tokens", outcome.completion_tokens}});
+          {{"http_request_id", std::move(http_request_id)},
+           {"prompt_tokens", outcome.prompt_tokens},
+           {"completion_tokens", outcome.completion_tokens},
+           {"decode_tokens", outcome.completion_tokens > 0 ? outcome.completion_tokens - 1 : 0},
+           {"computed_prefill_tokens", outcome.stats.computed_prefill_tokens},
+           {"cached_tokens", outcome.stats.reused_prompt_tokens},
+           {"prefill_execution_seconds", outcome.stats.timings.prefill_seconds},
+           {"decode_execution_seconds", outcome.stats.timings.decode_seconds},
+           {"control_execution_seconds", outcome.stats.timings.control_seconds},
+           {"queue_seconds", outcome.stats.engine_timing.queue_wait_seconds},
+           {"paused_ms", outcome.stats.scheduling.paused_ns / 1000000.0},
+           {"replayed_tokens", outcome.stats.scheduling.replayed_tokens},
+           {"device_to_host_bytes", outcome.stats.scheduling.device_to_host_bytes},
+           {"host_to_device_bytes", outcome.stats.scheduling.host_to_device_bytes},
+           {"execution", product::request_execution_json(outcome.stats)}});
 }
 
 void ServiceObservations::rejected(std::uint64_t id) {
+    std::string http_request_id;
     {
         std::lock_guard lock(mutex_);
-        requests_.erase(id);
+        http_request_id = forget_request(id);
         ++counters_.rejected;
     }
-    event("request_rejected", id);
+    if (events.has_subscribers()) {
+        event("request_rejected", id, {{"http_request_id", std::move(http_request_id)}});
+    }
 }
 
 void ServiceObservations::failed(std::uint64_t id, bool cancelled) {
+    std::string http_request_id;
     {
         std::lock_guard lock(mutex_);
-        requests_.erase(id);
+        http_request_id = forget_request(id);
         ++(cancelled ? counters_.cancelled : counters_.failed);
     }
-    event(cancelled ? "request_cancelled" : "request_failed", id);
+    if (events.has_subscribers()) {
+        event(cancelled ? "request_cancelled" : "request_failed", id,
+              {{"http_request_id", std::move(http_request_id)}});
+    }
 }
 
-void ServiceObservations::response_failed(std::uint64_t id) {
+void ServiceObservations::response_failed(const RequestLogContext& context) {
     {
         std::lock_guard lock(mutex_);
         ++counters_.response_failures;
     }
-    event("response_failed", id);
+    if (events.has_subscribers()) {
+        event("response_failed", context.id, {{"http_request_id", context.http_request_id}});
+    }
 }
 
 void ServiceObservations::stop() { events.close(); }

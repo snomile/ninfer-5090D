@@ -138,6 +138,7 @@ EngineCore<Instance>::record_committed_output(const std::shared_ptr<Request>& re
     request->last_progress      = now;
     if (!request->first_token) {
         request->first_token = now;
+        observe_scheduling(request, GenerationSchedulingTransition::FirstToken, now);
         if (request->observation.first_token) {
             GenerationFirstTokenObservation observation{
                 .prepare_seconds = request->prepare_seconds,
@@ -347,7 +348,8 @@ bool EngineCore<Instance>::prepare_completion(const std::shared_ptr<Request>& re
     }
     if (request->completion_index && pending_completions_[*request->completion_index].ready)
         return false;
-    if (request->preemption_count) {
+    // Close the observed worker interval before a slow HTTP consumer drains buffered output.
+    if (request->admitted_at) {
         observe_scheduling(request, GenerationSchedulingTransition::Terminal);
     }
     if (admission_decision_ && admission_decision_->request == request) {

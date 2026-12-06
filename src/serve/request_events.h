@@ -6,9 +6,28 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace ninfer::serve {
+
+[[nodiscard]] inline const char* scheduling_transition_name(GenerationSchedulingTransition value) {
+    using Transition = GenerationSchedulingTransition;
+    switch (value) {
+    case Transition::PauseStarted: return "pause_started";
+    case Transition::Paused: return "paused";
+    case Transition::RestoreStarted: return "restore_started";
+    case Transition::Restored: return "restored";
+    case Transition::ReplayComplete: return "replay_complete";
+    case Transition::RecoveryComplete: return "recovery_complete";
+    case Transition::SnapshotRevoked: return "snapshot_revoked";
+    case Transition::Terminal: return "terminal";
+    case Transition::Admitted: return "admitted";
+    case Transition::PrefillStarted: return "prefill_started";
+    case Transition::FirstToken: return "decode_started";
+    }
+    throw std::logic_error("invalid scheduling transition");
+}
 
 struct RequestLogContext {
     std::uint64_t engine_request_id = 0;

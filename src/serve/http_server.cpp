@@ -3,6 +3,7 @@
 #include "serve/anthropic_messages.h"
 #include "serve/http_transport.h"
 #include "serve/openai_common.h"
+#include "serve/request_identity.h"
 #include "serve/request_log.h"
 
 #include <nlohmann/json.hpp>
@@ -33,10 +34,11 @@ bool is_openai_path(std::string_view path) {
 }
 
 void ensure_http_request_id(const httplib::Request& request, httplib::Response& response) {
+    const auto proxy_id = proxy_request_id(request);
     if (is_anthropic_path(request.path) && !response.has_header("request-id")) {
-        response.set_header("request-id", new_anthropic_request_id());
+        response.set_header("request-id", proxy_id.empty() ? new_anthropic_request_id() : proxy_id);
     } else if (is_openai_path(request.path) && !response.has_header("x-request-id")) {
-        response.set_header("x-request-id", new_openai_request_id());
+        response.set_header("x-request-id", proxy_id.empty() ? new_openai_request_id() : proxy_id);
     }
 }
 
@@ -229,7 +231,7 @@ void HttpServer::RequestLifecycle::failure(const RequestFailure& failure) {
 }
 
 void HttpServer::RequestLifecycle::response_failure(const RequestFailure& failure) {
-    owner_->record_response_failure(context_.id, failure);
+    owner_->record_response_failure(context_, failure);
 }
 
 std::shared_ptr<HttpServer::RequestLifecycle> HttpServer::begin_request(RequestLogContext context) {
@@ -278,9 +280,9 @@ void HttpServer::record_request_failure(const RequestLogContext& context,
     operational_log_.request_failure(context, failure);
 }
 
-void HttpServer::record_response_failure(std::uint64_t request_id, const RequestFailure& failure) {
-    observations_.response_failed(request_id);
-    operational_log_.response_failure(request_id, failure);
+void HttpServer::record_response_failure(const RequestLogContext& context, const RequestFailure& failure) {
+    observations_.response_failed(context);
+    operational_log_.response_failure(context.id, failure);
 }
 
 void HttpServer::record_throughput(const ThroughputReport& report) {

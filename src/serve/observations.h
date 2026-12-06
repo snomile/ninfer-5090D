@@ -70,10 +70,11 @@ public:
     };
 
     [[nodiscard]] std::shared_ptr<Subscription> subscribe();
+    [[nodiscard]] bool has_subscribers() const;
     void publish(const std::string& event);
     void close();
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::array<std::weak_ptr<Subscription>, kMaxSubscribers> subscribers_;
     bool closed_ = false;
 };
@@ -99,13 +100,18 @@ public:
     void done(std::uint64_t id, const GenerationOutcome&);
     void rejected(std::uint64_t id);
     void failed(std::uint64_t id, bool cancelled);
-    void response_failed(std::uint64_t id);
+    void response_failed(const RequestLogContext&);
     void stop();
 
     MonitorEvents events;
 private:
     void event(const char* kind, std::uint64_t id, nlohmann::json details = {});
+    std::string forget_request(std::uint64_t id);
     std::string instance_id_;
+    // Use one correlation pair for the entire event stream. Independently rounding wall time
+    // and delivery latency can reverse two consecutive sub-millisecond worker boundaries.
+    const std::chrono::steady_clock::time_point steady_origin_ = std::chrono::steady_clock::now();
+    const std::chrono::system_clock::time_point wall_origin_ = std::chrono::system_clock::now();
     double start_seconds_ = 0;
     EngineSnapshot baseline_;
     mutable std::mutex mutex_;
