@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -63,8 +64,9 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Application-owned operational logger lifetime. Construction does not mutate spdlog's global
-// default logger or registry; producers receive and retain the returned explicit shared handle.
+// Service logs use a private bounded worker and drop new records on overflow. Stop producers
+// before destruction drains the worker. Other presentations retain synchronous output.
+// Construction does not mutate spdlog's global default logger or registry.
 class LoggingRuntime {
 public:
     explicit LoggingRuntime(LoggingOptions options);
@@ -77,6 +79,7 @@ public:
 
     [[nodiscard]] std::shared_ptr<spdlog::logger> logger() const noexcept;
     [[nodiscard]] std::shared_ptr<TerminalProgress> terminal_progress() const noexcept;
+    [[nodiscard]] std::size_t dropped_records() const;
     void flush() noexcept;
 
 private:

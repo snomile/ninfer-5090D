@@ -6,20 +6,25 @@
 
 #include <spdlog/logger.h>
 
-#include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <filesystem>
-#include <iomanip>
-#include <sstream>
+#include <fcntl.h>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
-
+#include <variant>
+#include <vector>
 #include <unistd.h>
 
 namespace ninfer::serve {
@@ -45,21 +50,6 @@ std::filesystem::path normalized_absolute_path(const std::string& value) {
     error.clear();
     path = std::filesystem::absolute(value, error);
     return error ? std::filesystem::path(value).lexically_normal() : path.lexically_normal();
-}
-
-std::string cuda_version_string(int version) {
-    if (version <= 0) { return {}; }
-    return std::to_string(version / 1000) + '.' + std::to_string((version % 1000) / 10);
-}
-
-std::string cuda_uuid_string(const cudaUUID_t& uuid) {
-    std::ostringstream out;
-    out << "GPU-" << std::hex << std::setfill('0');
-    for (int i = 0; i < 16; ++i) {
-        if (i == 4 || i == 6 || i == 8 || i == 10) { out << '-'; }
-        out << std::setw(2) << static_cast<unsigned int>(static_cast<unsigned char>(uuid.bytes[i]));
-    }
-    return out.str();
 }
 
 const char* finish_reason_name(ninfer::FinishReason reason) {
@@ -94,6 +84,8 @@ std::string tool_choice_name(const ToolChoice& choice) {
         return "auto";
     case ToolChoiceMode::None:
         return "none";
+    case ToolChoiceMode::Required:
+        return "required";
     }
     return "unknown";
 }
@@ -815,119 +807,243 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
     return record.dump();
 }
 
-ServerLogEnvironment query_server_log_environment(int device) {
-    ServerLogEnvironment environment;
-    environment.device               = device;
-    environment.cuda_compile_version = cuda_version_string(CUDART_VERSION);
+struct JsonlRequestLog::Impl {
+    struct SchedulingRecord {
+        std::uint64_t timestamp, request_id;
+        std::string http_request_id;
+        GenerationSchedulingObservation observation;
+    };
+    using Record = std::variant<std::string, SchedulingRecord>;
+    struct Pending {
+        Record record;
+        std::size_t bytes;
+    };
 
-    int runtime_version = 0;
-    if (cudaRuntimeGetVersion(&runtime_version) == cudaSuccess) {
-        environment.cuda_runtime_version = cuda_version_string(runtime_version);
+    Impl(const std::string& instance_id, const std::string& file,
+         std::shared_ptr<spdlog::logger> log)
+        : instance(instance_id), path(file), logger(std::move(log)) {
+        fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+        if (fd < 0) throw std::system_error(errno, std::generic_category(), "open " + file);
+        try {
+            worker = std::thread([this] { run(); });
+        } catch (...) {
+            ::close(fd);
+            throw;
+        }
     }
-    int driver_version = 0;
-    if (cudaDriverGetVersion(&driver_version) == cudaSuccess) {
-        environment.cuda_driver_version = cuda_version_string(driver_version);
+
+    ~Impl() {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        ready.notify_one();
+        worker.join();
+        ::close(fd);
     }
-    cudaDeviceProp properties{};
-    if (cudaGetDeviceProperties(&properties, device) == cudaSuccess) {
-        environment.gpu_name                  = properties.name;
-        environment.gpu_uuid                  = cuda_uuid_string(properties.uuid);
-        environment.total_device_memory_bytes = properties.totalGlobalMem;
-        environment.compute_capability_major  = properties.major;
-        environment.compute_capability_minor  = properties.minor;
+
+    void enqueue(Record record, std::size_t bytes) {
+        {
+            std::lock_guard lock(mutex);
+            if (stopping || !enabled.load(std::memory_order_relaxed) ||
+                queue.size() >= kMaxQueuedRecords || bytes > kMaxQueuedBytes - queued_bytes) {
+                ++dropped;
+                return;
+            }
+            queue.push_back({std::move(record), bytes});
+            queued_bytes += bytes;
+        }
+        ready.notify_one();
     }
-    return environment;
-}
+
+    void run() noexcept {
+        using Clock = std::chrono::steady_clock;
+        constexpr auto interval = std::chrono::milliseconds(250);
+        auto deadline = Clock::now() + interval;
+        std::string batch;
+        std::vector<std::size_t> line_ends;
+        std::uint64_t unconfirmed = 0;
+        std::uint64_t reported_drops = 0;
+        const auto write_batch = [&] {
+            auto next_line = line_ends.begin();
+            std::size_t offset = 0;
+            while (offset < batch.size()) {
+                const auto n = ::write(fd, batch.data() + offset, batch.size() - offset);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) throw std::system_error(n < 0 ? errno : EIO, std::generic_category(),
+                                                    "write " + path);
+                offset += static_cast<std::size_t>(n);
+                // A partial system write may include several complete lines and part of the next.
+                const auto end = std::upper_bound(next_line, line_ends.end(), offset);
+                const auto confirmed = static_cast<std::uint64_t>(end - next_line);
+                written.fetch_add(confirmed, std::memory_order_relaxed);
+                unconfirmed -= confirmed;
+                next_line = end;
+            }
+            batch.clear();
+            line_ends.clear();
+        };
+        try {
+            for (;;) {
+                std::optional<Pending> pending;
+                bool finish;
+                {
+                    std::unique_lock lock(mutex);
+                    ready.wait_until(lock, deadline, [&] { return stopping || !queue.empty(); });
+                    if (!queue.empty()) {
+                        pending.emplace(std::move(queue.front()));
+                        queue.pop_front();
+                        queued_bytes -= pending->bytes;
+                    }
+                    finish = stopping && queue.empty();
+                }
+                bool live_trigger = false;
+                if (pending) {
+                    ++unconfirmed;
+                    std::string record;
+                    if (auto* serialized = std::get_if<std::string>(&pending->record)) {
+                        record = std::move(*serialized);
+                    } else {
+                        const auto& event = std::get<SchedulingRecord>(pending->record);
+                        const auto& observation = event.observation;
+                        live_trigger = observation.transition == GenerationSchedulingTransition::Paused ||
+                            (observation.transition == GenerationSchedulingTransition::Restored &&
+                             observation.route == GenerationRecoveryRoute::Replay);
+                        record = format_request_scheduling_json(instance, event.timestamp,
+                            event.request_id, event.http_request_id, event.observation);
+                    }
+                    batch.append(record).push_back('\n');
+                    line_ends.push_back(batch.size());
+                }
+                const auto now = Clock::now();
+                if (finish || live_trigger || now >= deadline || batch.size() >= 256 * 1024) {
+                    const auto losses = dropped.load(std::memory_order_relaxed);
+                    const bool status_changed = losses != reported_drops;
+                    if (status_changed) {
+                        auto status = event_base(instance, unix_time_ms(), "request_log_status");
+                        status["dropped_records"] = losses;
+                        batch.append(status.dump()).push_back('\n');
+                    }
+                    write_batch();
+                    if (status_changed) {
+                        reported_drops = losses;
+                        try {
+                            if (logger) logger->warn("request log dropped {} records | queue full | {}",
+                                                     losses, product::format_pretty_text(path));
+                        } catch (...) {}
+                    }
+                    deadline = now + interval;
+                }
+                if (finish) break;
+            }
+        } catch (...) {
+            {
+                std::lock_guard lock(mutex);
+                ++errors;
+                dropped.fetch_add(queue.size() + unconfirmed, std::memory_order_relaxed);
+                queue.clear();
+                queued_bytes = 0;
+                enabled.store(false, std::memory_order_release);
+            }
+            try {
+                if (logger) logger->error("request log disabled | write failed | {}",
+                                           product::format_pretty_text(path));
+            } catch (...) {}
+        }
+    }
+
+    const std::string& instance;
+    const std::string path;
+    std::shared_ptr<spdlog::logger> logger;
+    int fd = -1;
+    std::atomic<bool> enabled{true};
+    std::atomic<std::uint64_t> written{0}, dropped{0}, errors{0};
+    mutable std::mutex mutex;
+    std::condition_variable ready;
+    std::deque<Pending> queue;
+    std::size_t queued_bytes = 0;
+    bool stopping = false;
+    std::thread worker;
+};
 
 JsonlRequestLog::JsonlRequestLog(std::string server_instance_id, const std::string& path,
                                  const std::string& protected_artifact_path,
                                  std::shared_ptr<spdlog::logger> logger)
-    : path_(path), server_instance_id_(std::move(server_instance_id)), logger_(std::move(logger)) {
-    if (path_.empty()) { return; }
+    : server_instance_id_(std::move(server_instance_id)) {
+    if (path.empty()) { return; }
     if (!protected_artifact_path.empty() &&
-        normalized_absolute_path(path_) == normalized_absolute_path(protected_artifact_path)) {
+        normalized_absolute_path(path) == normalized_absolute_path(protected_artifact_path)) {
         throw std::invalid_argument("request JSONL log must not overwrite the model artifact");
     }
-    output_.open(path_, std::ios::out | std::ios::app);
-    if (!output_) {
-        throw std::runtime_error("failed to open request JSONL log for append: " + path_);
-    }
+    impl_ = std::make_unique<Impl>(server_instance_id_, path, std::move(logger));
+}
+
+JsonlRequestLog::~JsonlRequestLog() = default;
+
+bool JsonlRequestLog::enabled() const noexcept {
+    return impl_ && impl_->enabled.load(std::memory_order_acquire);
+}
+
+bool JsonlRequestLog::begin_record() {
+    if (!impl_) return false; // No log configured: nothing was meant to be written.
+    if (enabled()) return true;
+    impl_->dropped.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+RequestLogStatistics JsonlRequestLog::statistics() const {
+    if (!impl_) return {};
+    std::lock_guard lock(impl_->mutex);
+    return {.enabled = impl_->enabled.load(std::memory_order_relaxed),
+            .written_records = impl_->written.load(std::memory_order_relaxed),
+            .dropped_records = impl_->dropped.load(std::memory_order_relaxed),
+            .write_errors = impl_->errors.load(std::memory_order_relaxed),
+            .queued_records = impl_->queue.size(),
+            .queued_bytes = impl_->queued_bytes};
 }
 
 void JsonlRequestLog::write_startup_config(const product::ServeOptions& options) {
-    if (enabled()) append(format_startup_config_json(server_instance_id_, unix_time_ms(), options));
-}
-
-void JsonlRequestLog::write_server_start(const product::ServeOptions& options,
-                                         const ninfer::EngineOptions& engine_options,
-                                         const ninfer::ModelSamplingDefaults& sampling_defaults,
-                                         const std::string& public_model_id,
-                                         const EngineDescription& description,
-                                         const StartupReport& startup,
-                                         const EngineSnapshot& snapshot) {
-    if (!enabled()) { return; }
-    std::error_code error;
-    const std::uintmax_t size =
-        std::filesystem::file_size(options.launch.engine.artifact_path, error);
-    const std::optional<std::uint64_t> artifact_size =
-        error ? std::nullopt : std::optional<std::uint64_t>(size);
-    append(format_server_start_json(
-        server_instance_id_, unix_time_ms(), options, engine_options, sampling_defaults,
-        public_model_id, description, startup, snapshot,
-        query_server_log_environment(options.launch.engine.device), artifact_size));
+    if (begin_record()) append(format_startup_config_json(server_instance_id_, unix_time_ms(), options));
 }
 
 void JsonlRequestLog::write_request_start(const RequestLogContext& context) {
-    if (!enabled()) { return; }
+    if (!begin_record()) { return; }
     append(format_request_start_json(server_instance_id_, unix_time_ms(), context));
 }
 
 void JsonlRequestLog::write_request_scheduling(
     std::uint64_t request_id, const std::string& http_request_id,
     const ninfer::GenerationSchedulingObservation& observation) {
-    if (!enabled()) { return; }
-    append(format_request_scheduling_json(server_instance_id_, unix_time_ms(), request_id,
-                                          http_request_id, observation));
+    if (!begin_record()) { return; }
+    impl_->enqueue(Impl::SchedulingRecord{unix_time_ms(), request_id, http_request_id, observation},
+                   sizeof(Impl::SchedulingRecord) + http_request_id.size());
 }
 
 void JsonlRequestLog::write_request_rejected(const RequestRejectionLogContext& context) {
-    if (!enabled()) { return; }
+    if (!begin_record()) { return; }
     append(format_request_rejected_json(server_instance_id_, unix_time_ms(), context));
 }
 
 void JsonlRequestLog::write_request_done(const RequestLogContext& context,
                                          const GenerationOutcome& outcome) {
-    if (!enabled()) { return; }
+    if (!begin_record()) { return; }
     append(format_request_done_json(server_instance_id_, unix_time_ms(), context, outcome));
 }
 
 void JsonlRequestLog::write_request_error(const RequestLogContext& context,
                                           const std::string& message) {
-    if (!enabled()) { return; }
+    if (!begin_record()) { return; }
     append(format_request_error_json(server_instance_id_, unix_time_ms(), context, message));
 }
 
 void JsonlRequestLog::write_throughput(const ThroughputReport& report) {
-    if (!enabled()) { return; }
+    if (!begin_record()) { return; }
     append(format_throughput_json(server_instance_id_, unix_time_ms(), report));
 }
 
 void JsonlRequestLog::append(std::string record) {
-    bool report_failure = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (failed_) { return; }
-        output_ << record << '\n';
-        output_.flush();
-        if (!output_) {
-            failed_        = true;
-            report_failure = true;
-        }
-    }
-    if (report_failure && logger_ != nullptr) {
-        logger_->error("request log disabled | write failed | {}",
-                       product::format_pretty_text(path_));
-    }
+    const auto bytes = record.capacity() + 1;
+    impl_->enqueue(std::move(record), bytes);
 }
 
 } // namespace ninfer::serve

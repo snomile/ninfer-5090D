@@ -45,6 +45,7 @@ int main() {
     baseline.ranks[0].gpu_intervals[0] = {1, 1000, 1000};
     baseline.executions[1].units       = 3;
     baseline.executions[1].rows        = 5;
+    baseline.media.oversize_bypasses   = 4;
     baseline.decode_by_batch.resize(2);
     baseline.decode_by_batch[1].observe(
         {{ExecutionKind::Decode, 2, 2, 8}, {.total_ns = 10'000'000}});
@@ -83,9 +84,22 @@ int main() {
     running.runtime.context_transfers.kv.resize(3);
     running.runtime.context_transfers.kv[2][1].bytes = 8192;
     running.runtime.context_transfers.state[4].bytes = 1024;
+    running.media.capacity_bytes = 4096;
+    running.media.live_capacity_bytes = 8192;
+    running.media.entries = 2;
+    running.media.inflight = 3;
+    running.media.preprocess_threads = 4;
+    running.media.oversize_bypasses += 2;
     observations.first_token(1, {.prepare_seconds = 0.05, .elapsed_since_submit_seconds = 0.2});
     const auto live =
         metrics.render(observations.normalize(running), observations.snapshot(), true);
+    check(live.find("ninfer_media_cache_capacity_bytes 4096\n") != std::string::npos &&
+              live.find("ninfer_media_cache_live_capacity_bytes 8192\n") != std::string::npos &&
+              live.find("ninfer_media_cache_entries 2\n") != std::string::npos &&
+              live.find("ninfer_media_cache_inflight 3\n") != std::string::npos &&
+              live.find("ninfer_media_preprocess_threads 4\n") != std::string::npos &&
+              live.find("ninfer_media_cache_oversize_bypasses_total 2\n") != std::string::npos,
+          "media metrics must preserve capacity gauges and exclude warmup from bypass counters");
     check(live.find("ninfer_communication_calls_total{rank=\"0\",node=\"0\",group=\"4\","
                     "size=\"2\",backend=\"nccl\",path=\"graph\",operation=\"all_reduce\"} 4\n") !=
               std::string::npos,

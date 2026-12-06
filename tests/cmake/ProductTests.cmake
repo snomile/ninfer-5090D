@@ -54,11 +54,12 @@ ninfer_add_test(ninfer_metrics_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_metrics.cpp"
   LIBRARIES ninfer_serve)
 
-foreach(probe IN ITEMS chat_controls request_timeline_events)
+foreach(probe IN ITEMS async_logging chat_controls request_timeline_events)
   ninfer_add_test(ninfer_${probe}_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_${probe}.cpp"
     LIBRARIES ninfer_serve)
 endforeach()
+set_tests_properties(ninfer_async_logging_test PROPERTIES TIMEOUT 30)
 
 ninfer_add_test(ninfer_http_error_handler_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_error_handler.cpp"

@@ -1,7 +1,10 @@
 #include "product/logging/logging.h"
 
+#include <spdlog/async_logger.h>
+#include <spdlog/details/thread_pool.h>
 #include <spdlog/formatter.h>
 #include <spdlog/logger.h>
+#include <spdlog/sinks/callback_sink.h>
 #include <spdlog/sinks/sink.h>
 #include <spdlog/sinks/stdout_color_sinks.h>
 
@@ -11,6 +14,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -261,19 +265,46 @@ void TerminalProgress::clear() noexcept { impl_->sink->clear(); }
 struct LoggingRuntime::Impl {
     explicit Impl(LoggingOptions options) {
         const spdlog::level::level_enum level = to_spdlog_level(options.level);
-        auto sink = std::make_shared<ProgressAwareStderrSink>(to_spdlog_color_mode(options.color));
+        sink = std::make_shared<ProgressAwareStderrSink>(to_spdlog_color_mode(options.color));
         progress  = std::shared_ptr<TerminalProgress>(new TerminalProgress(
             std::make_unique<TerminalProgress::Impl>(sink, level <= spdlog::level::info)));
-        logger    = std::make_shared<spdlog::logger>(std::move(options.logger_name), sink);
+        if (options.presentation == LogPresentation::Service) {
+            pool = std::make_shared<spdlog::details::thread_pool>(2048, 1);
+            service_logger = std::make_shared<spdlog::async_logger>(
+                std::move(options.logger_name), sink, pool, spdlog::async_overflow_policy::discard_new);
+            logger = service_logger;
+        } else {
+            logger = std::make_shared<spdlog::logger>(std::move(options.logger_name), sink);
+        }
         logger->set_formatter(std::make_unique<PrettyLogFormatter>(options.presentation));
         logger->set_level(level);
         logger->flush_on(spdlog::level::warn);
-        logger->set_error_handler([sink](const std::string& message) noexcept {
+        logger->set_error_handler([sink = sink](const std::string& message) noexcept {
             sink->clear();
             report_logging_error(message);
         });
     }
 
+    ~Impl() {
+        const auto dropped = pool ? pool->discard_counter() : 0;
+        pool.reset(); // Join after all accepted records, including when the queue was full.
+        try {
+            if (dropped) {
+                const auto message = "operational log dropped " + std::to_string(dropped) +
+                                     " records | queue full";
+                sink->log(spdlog::details::log_msg({}, spdlog::level::warn, message));
+            }
+            sink->flush();
+        } catch (const std::exception& exception) {
+            report_logging_error(exception.what());
+        } catch (...) {
+            report_logging_error("unknown flush error");
+        }
+    }
+
+    std::shared_ptr<ProgressAwareStderrSink> sink;
+    std::shared_ptr<spdlog::details::thread_pool> pool;
+    std::shared_ptr<spdlog::async_logger> service_logger;
     std::shared_ptr<spdlog::logger> logger;
     std::shared_ptr<TerminalProgress> progress;
 };
@@ -281,7 +312,7 @@ struct LoggingRuntime::Impl {
 LoggingRuntime::LoggingRuntime(LoggingOptions options)
     : impl_(std::make_unique<Impl>(std::move(options))) {}
 
-LoggingRuntime::~LoggingRuntime() { flush(); }
+LoggingRuntime::~LoggingRuntime() = default;
 
 std::shared_ptr<spdlog::logger> LoggingRuntime::logger() const noexcept { return impl_->logger; }
 
@@ -289,9 +320,27 @@ std::shared_ptr<TerminalProgress> LoggingRuntime::terminal_progress() const noex
     return impl_->progress;
 }
 
+std::size_t LoggingRuntime::dropped_records() const {
+    return impl_->pool ? impl_->pool->discard_counter() : 0;
+}
+
 void LoggingRuntime::flush() noexcept {
     try {
-        impl_->logger->flush();
+        if (impl_->pool) {
+            // Only this explicit barrier waits. The one worker must finish preceding records
+            // and flush their sink before the caller can redirect stderr or inspect its file.
+            auto task = std::make_shared<std::packaged_task<void()>>(
+                [sink = impl_->sink] { sink->flush(); });
+            auto completion = task->get_future();
+            auto callback = std::make_shared<spdlog::sinks::callback_sink_st>(
+                [task](const spdlog::details::log_msg&) { (*task)(); });
+            auto barrier = std::make_shared<spdlog::async_logger>("", callback, impl_->pool);
+            impl_->pool->post_log(std::move(barrier), {{}, spdlog::level::info, {}},
+                                  spdlog::async_overflow_policy::block);
+            completion.get();
+        } else {
+            impl_->logger->flush();
+        }
     } catch (const std::exception& exception) {
         impl_->progress->clear();
         report_logging_error(exception.what());

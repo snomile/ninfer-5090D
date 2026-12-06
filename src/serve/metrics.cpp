@@ -604,6 +604,17 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
     counter("media_singleflight_waits_total", snapshot.media.singleflight_waits,
             "Shared in-flight media preparations.");
     counter("media_evictions_total", snapshot.media.evictions, "Media cache evictions.");
+    gauge("media_cache_capacity_bytes", snapshot.media.capacity_bytes,
+          "Retained media cache capacity.");
+    gauge("media_cache_live_capacity_bytes", snapshot.media.live_capacity_bytes,
+          "Capacity for media pinned by current consumers.");
+    gauge("media_cache_entries", snapshot.media.entries, "Retained media cache entries.");
+    gauge("media_cache_inflight", snapshot.media.inflight,
+          "Distinct items currently being preprocessed.");
+    gauge("media_preprocess_threads", snapshot.media.preprocess_threads,
+          "Media preprocessing worker threads.");
+    counter("media_cache_oversize_bypasses_total", snapshot.media.oversize_bypasses,
+            "Oversized media not retained in the cache.");
     return out.str();
 }
 
